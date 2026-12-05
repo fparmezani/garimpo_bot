@@ -23,11 +23,18 @@ const HELP = [
 // Global do runtime das Edge Functions do Supabase.
 declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void };
 
+// Grava eventos de diagnóstico (consultáveis em public.bot_events). Nunca lança.
+async function logEvent(kind: string, detail: Record<string, unknown>) {
+  const { error } = await supabase.from("bot_events").insert({ kind, detail });
+  if (error) console.error("logEvent failed", error);
+}
+
 type TgMessage = { message_id: number; chat: { id: number }; from?: { id: number }; text?: string; caption?: string };
 
 Deno.serve(async (req) => {
   if (req.method !== "POST") return new Response("ok");
   if (req.headers.get("X-Telegram-Bot-Api-Secret-Token") !== WEBHOOK_SECRET) {
+    EdgeRuntime.waitUntil(logEvent("bad_secret", { has_header: req.headers.has("X-Telegram-Bot-Api-Secret-Token") }));
     return new Response("forbidden", { status: 403 });
   }
   const update = await req.json();
@@ -37,13 +44,18 @@ Deno.serve(async (req) => {
   // Bot pessoal: ignora qualquer usuário fora da lista.
   if (!msg.from || !ALLOWED_USERS.includes(msg.from.id)) {
     console.warn("blocked user", msg.from?.id);
+    EdgeRuntime.waitUntil(Promise.all([
+      logEvent("blocked_user", { from_id: msg.from?.id, allowed_count: ALLOWED_USERS.length }),
+      sendMessage(msg.chat.id, `Acesso não autorizado. Seu id do Telegram é <code>${msg.from?.id}</code>.`),
+    ]).then((r) => logEvent("blocked_reply", { telegram: r[1] })));
     return new Response("ok");
   }
 
   // Responde 200 na hora (senão o Telegram reenvia) e processa em background.
-  EdgeRuntime.waitUntil(handle(msg).catch(async (err) => {
+  EdgeRuntime.waitUntil(logEvent("update", { text: (msg.text ?? msg.caption ?? "").slice(0, 200) }).then(() => handle(msg)).catch(async (err) => {
     console.error(err);
-    await sendMessage(msg.chat.id, `❌ Erro: ${esc(String(err?.message ?? err))}`, msg.message_id);
+    const tg = await sendMessage(msg.chat.id, `❌ Erro: ${esc(String(err?.message ?? err))}`, msg.message_id);
+    await logEvent("error", { error: String(err?.message ?? err), telegram_ok: tg?.ok, telegram_desc: tg?.description });
   }));
   return new Response("ok");
 });
