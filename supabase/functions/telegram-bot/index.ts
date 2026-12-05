@@ -78,7 +78,7 @@ async function saveYouTube(chatId: number, replyTo: number, id: string, rawText:
   const note = rawText.replace(/https?:\/\/\S+/g, "").trim() || null;
   await sendMessage(chatId, "⏳ Processando…", replyTo);
 
-  const meta = await fetchYouTubeMeta(id, Deno.env.get("YOUTUBE_API_KEY")!);
+  const meta = await fetchYouTubeMeta(id, (Deno.env.get("YOUTUBE_API_KEY") ?? Deno.env.get("GOOGLE_API"))!);
   const { data: row, error } = await supabase.from("videos").upsert({
     platform: "youtube",
     external_id: id,
