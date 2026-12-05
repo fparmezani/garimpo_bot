@@ -43,5 +43,5 @@ Telegram ──webhook──▶ Edge Function telegram-bot ──▶ YouTube Dat
 ## Limitações conhecidas
 - **Transcrição** usa as legendas públicas da página do vídeo (não há API oficial para vídeos de terceiros). O YouTube pode bloquear IPs de datacenter; aí o resumo sai só de título + descrição e a mensagem avisa "sem transcrição".
 - `min_similarity` (0.3) em `search_videos` é um chute inicial: calibre com seus dados.
-- Instagram: v2.
+- Instagram (mínimo): lê legenda e imagem das meta tags públicas (best-effort). Se o Instagram bloquear, salva só o link; mande o link de novo com um comentário para indexar.
 - Custo por vídeo: Claude Opus 5.5 com effort `low` (até ~US$ 0,08 por vídeo com transcrição longa de 15k tokens); Voyage `voyage-3.5-lite` é praticamente grátis nesse volume.

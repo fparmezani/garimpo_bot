@@ -2,6 +2,7 @@
 import { createClient } from "@supabase/supabase-js";
 import { analyzeVideo, embed } from "./ai.ts";
 import { escapeHtml as esc, sendMessage, sendPhoto } from "./telegram.ts";
+import { extractInstagramCode, fetchInstagramMeta } from "./instagram.ts";
 import { extractYouTubeId, fetchTranscript, fetchYouTubeMeta } from "./youtube.ts";
 
 const supabase = createClient(
@@ -15,7 +16,7 @@ const ALLOWED_USERS = (Deno.env.get("TELEGRAM_ALLOWED_USER_IDS") ?? "")
 
 const HELP = [
   "<b>Como usar</b>",
-  "• Compartilhe/cole um link do YouTube aqui para salvar (pode escrever um comentário junto).",
+  "• Compartilhe/cole um link do YouTube ou Instagram aqui para salvar (pode escrever um comentário junto).",
   "• <code>/buscar termo</code> busca nos vídeos salvos.",
   "• <code>/recentes</code> mostra os últimos salvos.",
 ].join("\n");
@@ -70,37 +71,98 @@ function handle(msg: TgMessage) {
   if (search) return searchVideos(chatId, search[1].trim());
 
   const ytId = extractYouTubeId(text);
-  if (ytId) return saveYouTube(chatId, msg.message_id, ytId, text);
-  if (/instagram\.com\//i.test(text)) {
-    return sendMessage(chatId, "Instagram ainda não é suportado (fica para a v2).", msg.message_id);
-  }
+  if (ytId) return saveVideo(chatId, msg.message_id, "youtube", ytId, text, () => loadYouTube(ytId));
+  const igCode = extractInstagramCode(text);
+  if (igCode) return saveVideo(chatId, msg.message_id, "instagram", igCode, text, () => loadInstagram(igCode));
   // Texto solto sem comando vira busca: mais rápido no celular.
   if (text && !text.startsWith("/")) return searchVideos(chatId, text);
   return sendMessage(chatId, HELP);
 }
 
-async function saveYouTube(chatId: number, replyTo: number, id: string, rawText: string) {
-  const { data: existing } = await supabase.from("videos")
-    .select("id, title, status").eq("platform", "youtube").eq("external_id", id).maybeSingle();
-  if (existing?.status === "ready") {
-    return sendMessage(chatId, `Já estava salvo: <b>${esc(existing.title ?? id)}</b>`, replyTo);
-  }
+const norm = (s: string) => s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, " ").trim();
 
+interface VideoBase {
+  url: string;
+  title: string;
+  channel: string | null;
+  description: string;
+  thumbnailUrl: string | null;
+  durationS?: number | null;
+  publishedAt?: string | null;
+  transcript: string | null;
+}
+
+async function loadYouTube(id: string): Promise<VideoBase> {
+  const meta = await fetchYouTubeMeta(id, (Deno.env.get("YOUTUBE_API_KEY") ?? Deno.env.get("GOOGLE_API"))!);
+  return { ...meta, transcript: await fetchTranscript(id) };
+}
+
+async function loadInstagram(code: string): Promise<VideoBase> {
+  const ig = await fetchInstagramMeta(code);
+  await logEvent("instagram_fetch", { code, ...ig.debug });
+  let thumbnailUrl: string | null = null;
+  if (ig.imageUrl) {
+    // A URL da imagem do Instagram expira: copiamos para o Storage.
+    try {
+      const img = await fetch(ig.imageUrl);
+      if (img.ok) {
+        const path = `instagram/${code}.jpg`;
+        const { error } = await supabase.storage.from("thumbnails").upload(path, await img.arrayBuffer(), {
+          contentType: img.headers.get("content-type") ?? "image/jpeg",
+          upsert: true,
+        });
+        if (!error) thumbnailUrl = supabase.storage.from("thumbnails").getPublicUrl(path).data.publicUrl;
+        else await logEvent("thumb_upload_error", { code, error: error.message });
+      }
+    } catch (err) {
+      await logEvent("thumb_upload_error", { code, error: String(err) });
+    }
+  }
+  const caption = ig.caption ?? "";
+  return {
+    url: `https://www.instagram.com/p/${code}/`,
+    title: caption ? caption.split("\n")[0].slice(0, 120) : `Post do Instagram${ig.author ? ` de @${ig.author}` : ""}`,
+    channel: ig.author ? `@${ig.author}` : null,
+    description: caption,
+    thumbnailUrl,
+    transcript: null,
+  };
+}
+
+async function saveVideo(
+  chatId: number,
+  replyTo: number,
+  platform: "youtube" | "instagram",
+  externalId: string,
+  rawText: string,
+  load: () => Promise<VideoBase>,
+) {
   // O que sobrar do texto além do link vira nota do usuário.
-  const note = rawText.replace(/https?:\/\/\S+/g, "").trim() || null;
+  // (O app do YouTube manda o título junto ao compartilhar: isso não conta como nota.)
+  let note: string | null = rawText.replace(/https?:\/\/\S+/g, "").trim() || null;
+  const sameAsTitle = (t?: string | null) => !!note && !!t && norm(t).includes(norm(note!));
+
+  const { data: existing } = await supabase.from("videos")
+    .select("id, title, status").eq("platform", platform).eq("external_id", externalId).maybeSingle();
+  // Já salvo e sem comentário novo: nada a fazer. Com comentário, reprocessa (útil no Instagram).
+  if (sameAsTitle(existing?.title)) note = null;
+  if (existing?.status === "ready" && !note) {
+    return sendMessage(chatId, `Já estava salvo: <b>${esc(existing.title ?? externalId)}</b>`, replyTo);
+  }
   await sendMessage(chatId, "⏳ Processando…", replyTo);
 
-  const meta = await fetchYouTubeMeta(id, (Deno.env.get("YOUTUBE_API_KEY") ?? Deno.env.get("GOOGLE_API"))!);
+  const v = await load();
+  if (sameAsTitle(v.title)) note = null;
   const { data: row, error } = await supabase.from("videos").upsert({
-    platform: "youtube",
-    external_id: id,
-    url: meta.url,
-    title: meta.title,
-    channel: meta.channel,
-    description: meta.description,
-    thumbnail_url: meta.thumbnailUrl,
-    duration_s: meta.durationS,
-    published_at: meta.publishedAt,
+    platform,
+    external_id: externalId,
+    url: v.url,
+    title: v.title,
+    channel: v.channel,
+    description: v.description,
+    thumbnail_url: v.thumbnailUrl,
+    duration_s: v.durationS ?? null,
+    published_at: v.publishedAt ?? null,
     note,
     status: "pending",
     error: null,
@@ -108,14 +170,30 @@ async function saveYouTube(chatId: number, replyTo: number, id: string, rawText:
   if (error) throw error;
 
   try {
-    const transcript = await fetchTranscript(id);
-    const analysis = await analyzeVideo({ ...meta, transcript, note });
+    // Sem nenhum texto (Instagram bloqueou e você não comentou): guarda só o link.
+    if (!v.description && !v.transcript && !note) {
+      await supabase.from("videos").update({ status: "ready", category: "Outros" }).eq("id", row.id);
+      return sendMessage(
+        chatId,
+        `🔗 Salvei só o link (${platform === "instagram" ? "o Instagram não liberou a legenda" : "sem descrição"}).\n` +
+          "Para eu conseguir achar depois, mande o link de novo com um comentário sobre o vídeo.",
+        replyTo,
+      );
+    }
+
+    const analysis = await analyzeVideo({
+      title: v.title,
+      channel: v.channel ?? "",
+      description: v.description,
+      transcript: v.transcript,
+      note,
+    });
     const embedding = await embed(
-      [meta.title, analysis.summary, analysis.key_points.join("\n"), analysis.tags.join(", "), note ?? ""].join("\n"),
+      [v.title, analysis.summary, analysis.key_points.join("\n"), analysis.tags.join(", "), note ?? ""].join("\n"),
       "document",
     );
     const { error: upErr } = await supabase.from("videos").update({
-      transcript,
+      transcript: v.transcript,
       summary: analysis.summary,
       key_points: analysis.key_points,
       tags: analysis.tags,
@@ -125,15 +203,17 @@ async function saveYouTube(chatId: number, replyTo: number, id: string, rawText:
     }).eq("id", row.id);
     if (upErr) throw upErr;
 
+    const source = platform === "youtube" ? (v.transcript ? "" : " · sem transcrição") : " · Instagram";
     const caption = [
-      `✅ <b>${esc(meta.title.slice(0, 150))}</b>`,
-      `<i>${esc(analysis.category)}</i>${transcript ? "" : " · sem transcrição"}`,
+      `✅ <b>${esc(v.title.slice(0, 150))}</b>`,
+      `<i>${esc(analysis.category)}</i>${source}`,
       "",
       esc(analysis.summary.slice(0, 600)),
       "",
       esc(analysis.tags.map((t) => `#${t.replace(/\s+/g, "_")}`).join(" ").slice(0, 200)),
     ].join("\n");
-    await sendPhoto(chatId, meta.thumbnailUrl, caption);
+    if (v.thumbnailUrl) await sendPhoto(chatId, v.thumbnailUrl, caption);
+    else await sendMessage(chatId, caption, replyTo);
   } catch (err) {
     await supabase.from("videos").update({ status: "error", error: String(err) }).eq("id", row.id);
     throw err;
