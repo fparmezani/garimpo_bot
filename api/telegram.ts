@@ -1,11 +1,12 @@
 // Webhook do bot do Telegram: salva links do YouTube/Instagram e busca com /buscar.
 import { createHash } from "node:crypto";
 import { waitUntil } from "@vercel/functions";
-import { analyzeVideo, embed } from "../lib/ai.js";
+import { embed } from "../lib/ai.js";
 import { logEvent, query } from "../lib/db.js";
-import { extractInstagramCode, fetchInstagramMeta } from "../lib/instagram.js";
+import { extractInstagramCode } from "../lib/instagram.js";
 import { escapeHtml as esc, sendMessage, sendPhoto, setWebhook } from "../lib/telegram.js";
-import { extractYouTubeId, fetchTranscript, fetchYouTubeMeta } from "../lib/youtube.js";
+import { loadVideo, type Platform, setThumbnail, storeVideo } from "../lib/videos.js";
+import { extractYouTubeId } from "../lib/youtube.js";
 
 // Derivado do token do bot: uma chave a menos para cadastrar.
 const webhookSecret = () => createHash("sha256").update(`webhook:${process.env.TELEGRAM_BOT_TOKEN}`).digest("hex");
@@ -86,9 +87,9 @@ function handle(msg: TgMessage) {
   if (search) return searchVideos(chatId, search[1].trim());
 
   const ytId = extractYouTubeId(text);
-  if (ytId) return saveVideo(chatId, msg.message_id, "youtube", ytId, text, () => loadYouTube(ytId));
+  if (ytId) return saveVideo(chatId, msg.message_id, "youtube", ytId, text);
   const igCode = extractInstagramCode(text);
-  if (igCode) return saveVideo(chatId, msg.message_id, "instagram", igCode, text, () => loadInstagram(igCode));
+  if (igCode) return saveVideo(chatId, msg.message_id, "instagram", igCode, text);
   // Texto solto sem comando vira busca: mais rápido no celular.
   if (text && !text.startsWith("/")) return searchVideos(chatId, text);
   return sendMessage(chatId, HELP);
@@ -96,53 +97,12 @@ function handle(msg: TgMessage) {
 
 const norm = (s: string) => s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, " ").trim();
 
-interface VideoBase {
-  url: string;
-  title: string;
-  channel: string | null;
-  description: string;
-  thumbnail: string | Blob | null; // URL, ou os bytes quando a URL expira (Instagram)
-  durationS?: number | null;
-  publishedAt?: string | null;
-  transcript: string | null;
-}
-
-async function loadYouTube(id: string): Promise<VideoBase> {
-  const { thumbnailUrl, ...meta } = await fetchYouTubeMeta(id, (process.env.YOUTUBE_API_KEY ?? process.env.GOOGLE_API)!);
-  return { ...meta, thumbnail: thumbnailUrl, transcript: await fetchTranscript(id) };
-}
-
-async function loadInstagram(code: string): Promise<VideoBase> {
-  const ig = await fetchInstagramMeta(code);
-  await logEvent("instagram_fetch", { code, ...ig.debug });
-  let thumbnail: Blob | null = null;
-  if (ig.imageUrl) {
-    try {
-      const img = await fetch(ig.imageUrl);
-      if (img.ok) thumbnail = await img.blob();
-      else await logEvent("thumb_error", { code, status: img.status });
-    } catch (err) {
-      await logEvent("thumb_error", { code, error: String(err) });
-    }
-  }
-  const caption = ig.caption ?? "";
-  return {
-    url: `https://www.instagram.com/p/${code}/`,
-    title: caption ? caption.split("\n")[0].slice(0, 120) : `Post do Instagram${ig.author ? ` de @${ig.author}` : ""}`,
-    channel: ig.author ? `@${ig.author}` : null,
-    description: caption,
-    thumbnail,
-    transcript: null,
-  };
-}
-
 async function saveVideo(
   chatId: number,
   replyTo: number,
-  platform: "youtube" | "instagram",
+  platform: Platform,
   externalId: string,
   rawText: string,
-  load: () => Promise<VideoBase>,
 ) {
   // O que sobrar do texto além do link vira nota do usuário.
   // (O app do YouTube manda o título junto ao compartilhar: isso não conta como nota.)
@@ -158,54 +118,14 @@ async function saveVideo(
   }
   await sendMessage(chatId, "⏳ Processando…", replyTo);
 
-  const v = await load();
+  const v = await loadVideo(platform, externalId);
   if (sameAsTitle(v.title)) note = null;
-  const [row] = await query<{ id: string }>(
-    `insert into videos (platform, external_id, url, title, channel, description, thumbnail, duration_s, published_at, note)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-     on conflict (platform, external_id) do update set
-       url = excluded.url, title = excluded.title, channel = excluded.channel, description = excluded.description,
-       thumbnail = coalesce(excluded.thumbnail, videos.thumbnail), duration_s = excluded.duration_s,
-       published_at = excluded.published_at, note = excluded.note, status = 'pending', error = null
-     returning id`,
-    [platform, externalId, v.url, v.title, v.channel, v.description, typeof v.thumbnail === "string" ? v.thumbnail : null,
-      v.durationS ?? null, v.publishedAt ?? null, note]);
+  const { id, analysis } = await storeVideo(platform, externalId, v, note);
 
-  // Manda o resultado; se a foto foi enviada em bytes, guarda o file_id para reusar nas buscas.
-  const reply = async (html: string) => {
-    if (!v.thumbnail) return void await sendMessage(chatId, html, replyTo);
-    const fileId = await sendPhoto(chatId, v.thumbnail, html);
-    if (fileId && typeof v.thumbnail !== "string") await query("update videos set thumbnail = $1 where id = $2", [fileId, row.id]);
-  };
-
-  try {
-    // Sem nenhum texto (Instagram bloqueou e você não comentou): guarda só o link.
-    if (!v.description && !v.transcript && !note) {
-      await query("update videos set status = 'ready', category = 'Outros' where id = $1", [row.id]);
-      return await reply(
-        `🔗 Salvei só o link (${platform === "instagram" ? "o Instagram não liberou a legenda" : "sem descrição"}).\n` +
-          "Para eu conseguir achar depois, mande o link de novo com um comentário sobre o vídeo.",
-      );
-    }
-
-    const analysis = await analyzeVideo({
-      title: v.title,
-      channel: v.channel ?? "",
-      description: v.description,
-      transcript: v.transcript,
-      note,
-    });
-    const embedding = await embed(
-      [v.title, analysis.summary, analysis.key_points.join("\n"), analysis.tags.join(", "), note ?? ""].join("\n"),
-      "document",
-    );
-    await query(
-      `update videos set transcript = $2, summary = $3, key_points = $4, tags = $5, category = $6, embedding = $7, status = 'ready'
-       where id = $1`,
-      [row.id, v.transcript, analysis.summary, analysis.key_points, analysis.tags, analysis.category, JSON.stringify(embedding)]);
-
+  let html: string;
+  if (analysis) {
     const source = platform === "youtube" ? (v.transcript ? "" : " · sem transcrição") : " · Instagram";
-    const caption = [
+    html = [
       `✅ <b>${esc(v.title.slice(0, 150))}</b>`,
       `<i>${esc(analysis.category)}</i>${source}`,
       "",
@@ -213,11 +133,14 @@ async function saveVideo(
       "",
       esc(analysis.tags.map((t) => `#${t.replace(/\s+/g, "_")}`).join(" ").slice(0, 200)),
     ].join("\n");
-    await reply(caption);
-  } catch (err) {
-    await query("update videos set status = 'error', error = $2 where id = $1 and status <> 'ready'", [row.id, String(err)]);
-    throw err;
+  } else {
+    html = `🔗 Salvei só o link (${platform === "instagram" ? "o Instagram não liberou a legenda" : "sem descrição"}).\n` +
+      "Para eu conseguir achar depois, mande o link de novo com um comentário sobre o vídeo.";
   }
+  if (!v.thumbnail) return sendMessage(chatId, html, replyTo);
+  // Se a foto foi enviada em bytes, guarda o file_id para reusar nas buscas.
+  const fileId = await sendPhoto(chatId, v.thumbnail, html);
+  if (fileId && typeof v.thumbnail !== "string") await setThumbnail(id, fileId);
 }
 
 type Hit = { url: string; title: string | null; channel: string | null; thumbnail: string | null; summary: string | null; category: string | null };

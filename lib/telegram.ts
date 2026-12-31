@@ -4,7 +4,7 @@ const API = () => `https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}
 export interface TgResponse {
   ok: boolean;
   description?: string;
-  result?: { photo?: { file_id: string }[] };
+  result?: { message_id?: number; photo?: { file_id: string }[] };
 }
 
 async function call(method: string, body: Record<string, unknown> | FormData): Promise<TgResponse> {
@@ -50,6 +50,18 @@ export async function sendPhoto(chatId: number, photo: string | Blob, captionHtm
   if (res.ok) return res.result?.photo?.at(-1)?.file_id ?? null;
   await sendMessage(chatId, captionHtml);
   return null;
+}
+
+/** Sobe uma imagem sem deixar mensagem no chat (envia em silêncio e apaga) e devolve o file_id. */
+export async function uploadPhoto(chatId: number, photo: Blob): Promise<string | null> {
+  const body = new FormData();
+  body.set("chat_id", String(chatId));
+  body.set("photo", photo, "thumb.jpg");
+  body.set("disable_notification", "true");
+  const res = await call("sendPhoto", body);
+  if (!res.ok) return null;
+  await call("deleteMessage", { chat_id: chatId, message_id: res.result?.message_id });
+  return res.result?.photo?.at(-1)?.file_id ?? null;
 }
 
 export function setWebhook(url: string, secretToken: string) {
