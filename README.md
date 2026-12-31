@@ -22,19 +22,13 @@ Telegram ──webhook──▶ Edge Function telegram-bot ──▶ YouTube Dat
 2. **Chaves**: YouTube Data API v3 (Google Cloud Console), Anthropic, Voyage AI.
 3. **Supabase** (CLI):
    ```bash
-   supabase link --project-ref pyaboqwllwokcrssojrw   # projeto video-bot já criado
-   supabase db push                                   # aplica a migration
+   supabase link --project-ref xtqkagwsmczwzkydcpqw   # projeto video-bot já criado
+   supabase db push                                   # aplica as migrations
    cp .env.example .env  # preencha
    supabase secrets set --env-file .env
    supabase functions deploy telegram-bot --no-verify-jwt   # Telegram não manda JWT; a proteção é o secret token
    ```
-4. **Webhook**:
-   ```bash
-   curl "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setWebhook" \
-     --data-urlencode "url=https://<ref>.supabase.co/functions/v1/telegram-bot" \
-     --data-urlencode "secret_token=$TELEGRAM_WEBHOOK_SECRET" \
-     --data-urlencode 'allowed_updates=["message"]'
-   ```
+4. **Webhook**: depois de cadastrar as secrets, abra `https://<ref>.supabase.co/functions/v1/telegram-bot?setup`. A função aponta o webhook para ela mesma; o resultado (ou as secrets que faltam) fica em `public.bot_events`, `kind = 'setup'`.
 
 ## Segurança
 - Webhook valida `X-Telegram-Bot-Api-Secret-Token`; só usuários em `TELEGRAM_ALLOWED_USER_IDS` são atendidos.

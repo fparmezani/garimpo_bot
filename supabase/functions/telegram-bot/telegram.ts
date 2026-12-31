@@ -34,3 +34,7 @@ export function sendPhoto(chatId: number, photoUrl: string, captionHtml: string)
     parse_mode: "HTML",
   });
 }
+
+export function setWebhook(url: string, secretToken: string) {
+  return call("setWebhook", { url, secret_token: secretToken, allowed_updates: ["message"] });
+}

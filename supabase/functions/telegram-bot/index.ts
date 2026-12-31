@@ -1,7 +1,7 @@
 // Webhook do bot do Telegram: salva links do YouTube e busca com /buscar.
 import { createClient } from "@supabase/supabase-js";
 import { analyzeVideo, embed } from "./ai.ts";
-import { escapeHtml as esc, sendMessage, sendPhoto } from "./telegram.ts";
+import { escapeHtml as esc, sendMessage, sendPhoto, setWebhook } from "./telegram.ts";
 import { extractInstagramCode, fetchInstagramMeta } from "./instagram.ts";
 import { extractYouTubeId, fetchTranscript, fetchYouTubeMeta } from "./youtube.ts";
 
@@ -32,7 +32,24 @@ async function logEvent(kind: string, detail: Record<string, unknown>) {
 
 type TgMessage = { message_id: number; chat: { id: number }; from?: { id: number }; text?: string; caption?: string };
 
+// GET ?setup: aponta o webhook do Telegram para esta própria função, com as secrets já cadastradas.
+// Pode ficar público: não recebe parâmetros, é idempotente e o resultado só vai para bot_events.
+async function setup() {
+  const has = (...names: string[]) => names.some((n) => !!Deno.env.get(n));
+  const missing = [
+    ["TELEGRAM_BOT_TOKEN"], ["TELEGRAM_WEBHOOK_SECRET"], ["TELEGRAM_ALLOWED_USER_IDS"],
+    ["YOUTUBE_API_KEY", "GOOGLE_API"], ["ANTHROPIC_API_KEY"], ["VOYAGE_API_KEY", "VOYAGE_API"],
+  ].filter((names) => !has(...names)).map((names) => names.join("|"));
+  if (missing.length) return logEvent("setup", { ok: false, missing });
+  const tg = await setWebhook(`${Deno.env.get("SUPABASE_URL")}/functions/v1/telegram-bot`, WEBHOOK_SECRET);
+  await logEvent("setup", { ok: tg.ok, description: tg.description, allowed_count: ALLOWED_USERS.length });
+}
+
 Deno.serve(async (req) => {
+  if (req.method === "GET" && new URL(req.url).searchParams.has("setup")) {
+    await setup();
+    return new Response("ok");
+  }
   if (req.method !== "POST") return new Response("ok");
   if (req.headers.get("X-Telegram-Bot-Api-Secret-Token") !== WEBHOOK_SECRET) {
     EdgeRuntime.waitUntil(logEvent("bad_secret", { has_header: req.headers.has("X-Telegram-Bot-Api-Secret-Token") }));
