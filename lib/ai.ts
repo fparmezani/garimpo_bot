@@ -64,8 +64,9 @@ export async function analyzeVideo(input: {
   return JSON.parse(text.text) as VideoAnalysis;
 }
 
-/** Embedding multilíngue (voyage-3.5-lite, 1024 dims). input_type diferencia documento x consulta. */
-export async function embed(text: string, inputType: "document" | "query"): Promise<number[]> {
+/** retries: novas tentativas quando a Voyage responde 429 (sem cartão cadastrado o limite é de poucas por minuto).
+ * Embedding multilíngue (voyage-3.5-lite, 1024 dims). input_type diferencia documento x consulta. */
+export async function embed(text: string, inputType: "document" | "query", retries = 1): Promise<number[]> {
   const res = await fetch("https://api.voyageai.com/v1/embeddings", {
     method: "POST",
     headers: {
@@ -74,6 +75,10 @@ export async function embed(text: string, inputType: "document" | "query"): Prom
     },
     body: JSON.stringify({ model: "voyage-3.5-lite", input: [text.slice(0, 30_000)], input_type: inputType }),
   });
+  if (res.status === 429 && retries > 0) {
+    await new Promise((r) => setTimeout(r, 21_000));
+    return embed(text, inputType, retries - 1);
+  }
   if (!res.ok) throw new Error(`Voyage ${res.status}: ${await res.text()}`);
   return (await res.json()).data[0].embedding;
 }

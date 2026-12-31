@@ -6,7 +6,7 @@
     "node": "22.x"
   },
   "scripts": {
-    "build": "node scripts/migrate.mjs",
+    "build": "node scripts/migrate.mjs && (tsx scripts/import.ts || true)",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test test/*.test.ts"
   },
