@@ -69,7 +69,7 @@ export async function embed(text: string, inputType: "document" | "query"): Prom
   const res = await fetch("https://api.voyageai.com/v1/embeddings", {
     method: "POST",
     headers: {
-      "Authorization": `Bearer ${Deno.env.get("VOYAGE_API_KEY") ?? Deno.env.get("VOYAGE_API")}`,
+      "Authorization": `Bearer ${process.env.VOYAGE_API_KEY ?? process.env.VOYAGE_API}`,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({ model: "voyage-3.5-lite", input: [text.slice(0, 30_000)], input_type: inputType }),

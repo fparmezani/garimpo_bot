@@ -1,2 +1,5 @@
 .env
-supabase/.temp/
+.env.*
+!.env.example
+node_modules
+.vercel
